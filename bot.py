@@ -4986,6 +4986,60 @@ if ($chromeError) { Write-Output "CHROME_ERROR:$chromeError" }
     return start, finish
 
 
+def _windows_power_powershell() -> str:
+    """Disable guest sleep/hibernate and verify the active Windows power plan."""
+    return r'''
+$powerReady = 0
+$powerError = ''
+$powerSleepAc = -1
+$powerSleepDc = -1
+$powerHibernateAc = -1
+$powerHibernateDc = -1
+try {
+    function Invoke-PowerCfg([string[]]$Arguments) {
+        & "$env:SystemRoot\System32\powercfg.exe" @Arguments 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "powercfg $($Arguments -join ' ') exit $LASTEXITCODE"
+        }
+    }
+    function Get-PowerIndexes([string]$SettingAlias) {
+        $query = & "$env:SystemRoot\System32\powercfg.exe" `
+            /query SCHEME_CURRENT SUB_SLEEP $SettingAlias 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { throw "powercfg query $SettingAlias gagal" }
+        $values = @([regex]::Matches($query, '0x[0-9a-fA-F]{8}') |
+            ForEach-Object { [Convert]::ToUInt32($_.Value.Substring(2), 16) })
+        if ($values.Count -lt 2) { throw "nilai $SettingAlias tidak dapat dibaca" }
+        return @($values[$values.Count - 2], $values[$values.Count - 1])
+    }
+
+    Invoke-PowerCfg -Arguments @('/change', 'standby-timeout-ac', '0')
+    Invoke-PowerCfg -Arguments @('/change', 'standby-timeout-dc', '0')
+    Invoke-PowerCfg -Arguments @('/change', 'hibernate-timeout-ac', '0')
+    Invoke-PowerCfg -Arguments @('/change', 'hibernate-timeout-dc', '0')
+
+    $sleepIndexes = @(Get-PowerIndexes 'STANDBYIDLE')
+    $hibernateIndexes = @(Get-PowerIndexes 'HIBERNATEIDLE')
+    $powerSleepAc = [UInt32]$sleepIndexes[0]
+    $powerSleepDc = [UInt32]$sleepIndexes[1]
+    $powerHibernateAc = [UInt32]$hibernateIndexes[0]
+    $powerHibernateDc = [UInt32]$hibernateIndexes[1]
+    if ($powerSleepAc -ne 0 -or $powerSleepDc -ne 0 -or
+        $powerHibernateAc -ne 0 -or $powerHibernateDc -ne 0) {
+        throw 'sleep atau hibernate masih memiliki timeout'
+    }
+    $powerReady = 1
+} catch {
+    $powerError = ($_.Exception.Message -replace '[\r\n]+', ' ')
+}
+Write-Output "POWER_READY:$powerReady"
+Write-Output "POWER_SLEEP_AC_SECONDS:$powerSleepAc"
+Write-Output "POWER_SLEEP_DC_SECONDS:$powerSleepDc"
+Write-Output "POWER_HIBERNATE_AC_SECONDS:$powerHibernateAc"
+Write-Output "POWER_HIBERNATE_DC_SECONDS:$powerHibernateDc"
+if ($powerError) { Write-Output "POWER_ERROR:$powerError" }
+'''
+
+
 def _windows_branding_powershell() -> str:
     """Return an idempotent, narrowly scoped OEM/wallpaper cleanup script."""
     return r'''
@@ -5297,6 +5351,8 @@ try {
     $diskError = ($_.Exception.Message -replace '[\r\n]+', ' ')
 }
 
+__REINSTALLOS_POWER_BLOCK__
+
 __REINSTALLOS_BRANDING_BLOCK__
 
 $passwordReady = 0
@@ -5414,6 +5470,9 @@ if ($finalUserError) { Write-Output "FINAL_USER_ERROR:$finalUserError" }
             "__REINSTALLOS_CHROME_START_BLOCK__",
             chrome_start_script,
         ).replace(
+            "__REINSTALLOS_POWER_BLOCK__",
+            _windows_power_powershell(),
+        ).replace(
             "__REINSTALLOS_BRANDING_BLOCK__",
             _windows_branding_powershell(),
         ).replace(
@@ -5452,6 +5511,17 @@ if ($finalUserError) { Write-Output "FINAL_USER_ERROR:$finalUserError" }
         missing = [key for key, value in required.items() if values.get(key) != value]
         if missing:
             return False, "Verifikasi service Windows belum lengkap: " + ", ".join(missing), detected_os
+        if values.get("POWER_READY") != "1":
+            power_error = values.get("POWER_ERROR") or "unknown"
+            return False, "Power plan Windows belum aman: " + power_error[:250], detected_os
+        for power_key in (
+            "POWER_SLEEP_AC_SECONDS",
+            "POWER_SLEEP_DC_SECONDS",
+            "POWER_HIBERNATE_AC_SECONDS",
+            "POWER_HIBERNATE_DC_SECONDS",
+        ):
+            if values.get(power_key) != "0":
+                return False, "Verifikasi power plan Windows gagal: " + power_key, detected_os
         if values.get("BRANDING_READY") != "1":
             branding_error = values.get("BRANDING_ERROR") or "unknown"
             return False, "Branding Windows belum dapat dibersihkan: " + branding_error[:250], detected_os

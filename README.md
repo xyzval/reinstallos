@@ -141,6 +141,7 @@ Pass:         Digicore@1
 | Branding Windows ITIL | Finalizer menghapus branding Teddysun yang terlihat pada OEM info, wallpaper, lock-screen policy, dan shortcut; lalu menetapkan owner/manufacturer `ITIL` dengan backup rollback |
 | Chrome untuk LTSC 2024 | Khusus Windows 11 Enterprise LTSC 2024, bot mengunduh MSI Enterprise x64 resmi Google secara paralel dengan finalisasi, memvalidasi tanda tangan Google, memasang secara silent, dan mewajibkan verifikasi versi |
 | Ekspansi Disk Otomatis | Partisi C Windows dan filesystem root Linux otomatis diperbesar ke kapasitas maksimum yang aman sebelum instalasi dinyatakan selesai |
+| Windows Selalu Aktif | Finalizer menonaktifkan timeout sleep dan hibernate untuk daya AC/DC, lalu memverifikasi semua nilai efektif `0` sebelum job dinyatakan selesai |
 | Background Reinstall Jobs | VPS berbeda berjalan bersamaan; saat slot penuh job masuk antrean otomatis dan tetap persisten setelah restart |
 | Detail Jobs & Akses | Status/tahap/waktu/verifikasi ditampilkan rapi; akses final hanya dibuka setelah konfirmasi dan hanya untuk pemilik job terbaru |
 | SSH Command | Kirim command Bash (Linux) atau PowerShell (Windows) langsung dari Telegram |
@@ -299,6 +300,9 @@ manufacturer/registered owner menjadi `ITIL`, mengembalikan wallpaper ke bawaan
 Windows, dan menghapus shortcut atau lock-screen policy yang bernama Teddysun.
 Bot tidak mengubah bootloader, driver, file sistem, atau mekanisme aktivasi.
 Job hanya dinyatakan selesai setelah branding ITIL ikut terverifikasi.
+Finalizer juga menetapkan timeout standby dan hibernate AC/DC menjadi `0`
+(`Never`) pada power scheme aktif. Nilai efektif dibaca kembali melalui
+`powercfg`; jika salah satu nilai bukan `0`, job tidak dilaporkan berhasil.
 
 Khusus pilihan `Windows 11 Enterprise LTSC 2024 (24H2)`, finalizer mengunduh
 MSI Chrome Enterprise 64-bit dari URL resmi Google sejak awal pemeriksaan agar
