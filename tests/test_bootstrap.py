@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for per-user UpCloud bootstrap onboarding."""
 
+import hashlib
 import inspect
 import os
 import subprocess
@@ -393,7 +394,7 @@ class BootstrapTests(unittest.TestCase):
             "connect_target_sync",
             return_value=(connected, "linux", 22022, "root"),
         ), patch.object(
-            bot, "_prepare_installer_assets", return_value=(b"sh", b"bat", b"")
+            bot, "_prepare_installer_assets", return_value=(b"sh", b"bat", b"", b"")
         ), patch.object(bot, "_launch_from_linux") as launch:
             ok, error = bot.launch_reinstall_sync(
                 data,
@@ -404,6 +405,54 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("cannot persist launch state", error)
         launch.assert_not_called()
+
+    def test_cygwin_bootstrap_is_bundled_and_checksum_pinned(self):
+        payload = bot._load_cygwin_setup_asset()
+        self.assertEqual(len(payload), bot.CYGWIN_SETUP_BYTES)
+        self.assertTrue(payload.startswith(b"MZ"))
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), bot.CYGWIN_SETUP_SHA256)
+        self.assertIn(bot.CYGWIN_SETUP_VERSION, os.path.basename(bot.CYGWIN_SETUP_ASSET))
+
+    def test_asset_failure_is_recorded_before_launch_attempt(self):
+        data = {
+            "vps_ip": "203.0.113.10",
+            "vps_port": 22022,
+            "vps_user": "Administrator",
+            "vps_pass": "secret",
+            "os_type": "windows",
+            "ssh_host_key_sha256": bot._ssh_host_key_sha256(_SSH()),
+        }
+        connected = _SSH()
+        launch_attempts = []
+        with patch.object(
+            bot,
+            "connect_target_sync",
+            return_value=(connected, "windows", 22022, "Administrator"),
+        ), patch.object(
+            bot,
+            "_prepare_installer_assets",
+            side_effect=RuntimeError("Aset Cygwin lokal tidak tersedia"),
+        ), patch.object(bot, "_launch_from_windows") as launch:
+            ok, error = bot.launch_reinstall_sync(
+                data,
+                preflight_callback=lambda verified: None,
+                launch_attempt_callback=lambda: launch_attempts.append(True),
+            )
+
+        self.assertFalse(ok)
+        self.assertIn("Aset Cygwin lokal tidak tersedia", error)
+        self.assertEqual(launch_attempts, [])
+        launch.assert_not_called()
+        self.assertTrue(connected.closed)
+
+    def test_windows_launcher_rejects_tampered_cygwin_before_staging(self):
+        tampered = b"MZ" + b"0" * (bot.CYGWIN_SETUP_BYTES - 2)
+        with patch.object(bot, "_sftp_put_bytes") as put:
+            with self.assertRaisesRegex(RuntimeError, "Cygwin Windows lokal tidak valid"):
+                bot._launch_from_windows(
+                    _SSH(), {}, b"sh", b"bat", b"openssh", tampered
+                )
+        put.assert_not_called()
 
     def test_add_port_is_additive_and_handles_ubuntu_ssh_socket(self):
         source = inspect.getsource(bot.edit_port_handler)

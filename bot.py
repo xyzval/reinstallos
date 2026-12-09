@@ -118,7 +118,16 @@ LANG_OPTIONS = {"en": "English", "cn": "Chinese", "jp": "Japanese"}
 
 REINSTALL_SH_URL = "https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh"
 REINSTALL_BAT_URL = "https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.bat"
-CYGWIN_SETUP_URL = "https://www.cygwin.com/setup-x86_64.exe"
+# The Cygwin origin can reject data-center IPs with HTTP 403. Keep the exact
+# official, GPG-verified setup binary in the repository so a Windows source VPS
+# never depends on that origin during the destructive reinstall path.
+CYGWIN_SETUP_URL = "https://cygwin.com/setup-x86_64.exe"
+CYGWIN_SETUP_VERSION = "2.941"
+CYGWIN_SETUP_ASSET = os.path.join(
+    BASE_DIR, "assets", "cygwin-setup-2.941-x86_64.exe"
+)
+CYGWIN_SETUP_BYTES = 1604240
+CYGWIN_SETUP_SHA256 = "9d31ffc08b14eaaf5ddf15799a934f6bc1be3d87ed986736cb1980c508ed9502"
 WINDOWS_OPENSSH_URL = (
     "https://github.com/PowerShell/Win32-OpenSSH/releases/download/"
     "v9.5.0.0p1-Beta/OpenSSH-Win64.zip"
@@ -3622,6 +3631,21 @@ def _download_asset(url: str, expected_sha256: str = "", max_bytes: int = 8 * 10
     return data
 
 
+def _load_cygwin_setup_asset() -> bytes:
+    """Load the pinned official Cygwin bootstrap without a job-time download."""
+    try:
+        with open(CYGWIN_SETUP_ASSET, "rb") as asset_file:
+            data = asset_file.read(CYGWIN_SETUP_BYTES + 1)
+    except OSError as exc:
+        raise RuntimeError(f"Aset Cygwin lokal tidak tersedia: {exc}") from exc
+    if len(data) != CYGWIN_SETUP_BYTES or not data.startswith(b"MZ"):
+        raise RuntimeError("Aset Cygwin lokal memiliki ukuran/format tidak valid")
+    digest = hashlib.sha256(data).hexdigest()
+    if not hmac.compare_digest(digest.lower(), CYGWIN_SETUP_SHA256.lower()):
+        raise RuntimeError("Checksum aset Cygwin lokal tidak sesuai")
+    return data
+
+
 def _windows_openssh_trans_snippet(extra_ssh_port: int = 0) -> str:
     """Code inserted into trans.sh, retaining an optional custom SSH port."""
     try:
@@ -4192,7 +4216,12 @@ def _installer_arguments(data: dict) -> list:
     return args
 
 
-def _prepare_installer_assets(target_windows: bool, extra_ssh_port: int = 0) -> tuple:
+def _prepare_installer_assets(
+    target_windows: bool,
+    extra_ssh_port: int = 0,
+    source_windows: bool = False,
+) -> tuple:
+    """Prepare and validate every asset before launch state is persisted."""
     reinstall_sh = _download_asset(REINSTALL_SH_URL, max_bytes=512 * 1024)
     reinstall_bat = build_patched_reinstall_batch(
         _download_asset(REINSTALL_BAT_URL, max_bytes=128 * 1024)
@@ -4205,7 +4234,8 @@ def _prepare_installer_assets(target_windows: bool, extra_ssh_port: int = 0) -> 
             expected_sha256=WINDOWS_OPENSSH_SHA256,
             max_bytes=8 * 1024 * 1024,
         )
-    return reinstall_sh, reinstall_bat, openssh_zip
+    cygwin_setup = _load_cygwin_setup_asset() if source_windows else b""
+    return reinstall_sh, reinstall_bat, openssh_zip, cygwin_setup
 
 
 def _launch_from_linux(ssh, data: dict, reinstall_sh: bytes, openssh_zip: bytes) -> str:
@@ -4267,12 +4297,20 @@ def _launch_from_windows(
     reinstall_sh: bytes,
     reinstall_bat: bytes,
     openssh_zip: bytes,
+    cygwin_setup: bytes,
 ) -> str:
     # Upstream uses certutil for this bootstrap download, which can fail with
-    # Access Denied in a non-interactive scheduled task. Stage it over SFTP.
-    cygwin_setup = _download_asset(CYGWIN_SETUP_URL, max_bytes=8 * 1024 * 1024)
-    if len(cygwin_setup) < 1024 * 1024 or not cygwin_setup.startswith(b"MZ"):
-        raise RuntimeError("Bootstrap Cygwin Windows tidak valid")
+    # Access Denied in a non-interactive scheduled task. Stage the already
+    # validated, repository-pinned official Cygwin setup over SFTP instead.
+    if (
+        len(cygwin_setup) != CYGWIN_SETUP_BYTES
+        or not cygwin_setup.startswith(b"MZ")
+        or not hmac.compare_digest(
+            hashlib.sha256(cygwin_setup).hexdigest().lower(),
+            CYGWIN_SETUP_SHA256.lower(),
+        )
+    ):
+        raise RuntimeError("Bootstrap Cygwin Windows lokal tidak valid")
 
     remote_dir_cmd = r"C:\ProgramData\ReinstallOS"
     _, stdout, stderr = ssh.exec_command(
@@ -4340,16 +4378,17 @@ def launch_reinstall_sync(
         if preflight_callback:
             preflight_callback(data)
         report("downloading")
-        reinstall_sh, reinstall_bat, openssh_zip = _prepare_installer_assets(
+        reinstall_sh, reinstall_bat, openssh_zip, cygwin_setup = _prepare_installer_assets(
             data.get("os_type") == "windows",
             _requested_install_ssh_port(data),
+            source_windows=(source_os == "windows"),
         )
         if launch_attempt_callback:
             launch_attempt_callback()
         report("launching")
         if source_os == "windows":
             token = _launch_from_windows(
-                ssh, data, reinstall_sh, reinstall_bat, openssh_zip
+                ssh, data, reinstall_sh, reinstall_bat, openssh_zip, cygwin_setup
             )
         else:
             token = _launch_from_linux(ssh, data, reinstall_sh, openssh_zip)

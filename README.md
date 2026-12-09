@@ -440,7 +440,8 @@ systemctl daemon-reload
 - Linux hanya dinyatakan selesai setelah identitas OS, ekspansi aman filesystem root, ketersediaan `curl`, dan login `root` terverifikasi melalui port tersimpan, SSH 22, 22022, atau fallback 443
 - Windows hanya dinyatakan selesai setelah identitas OS, password final `Administrator` terverifikasi pada minimal satu endpoint SSH, RDP 3389 aktif di guest, dan ekspansi aman partisi C terverifikasi
 - OpenSSH Windows dibundel dari rilis resmi Microsoft Win32-OpenSSH yang dipin dan diverifikasi SHA-256; first boot tidak bergantung pada download OpenSSH
-- Saat reinstall dimulai dari Windows, bootstrap Cygwin diunduh oleh server bot lalu diunggah lewat SFTP; scheduled task tidak bergantung pada `certutil` yang dapat gagal pada sesi non-interaktif
+- Saat reinstall dimulai dari Windows, bootstrap Cygwin resmi versi 2.941 sudah dibundel di repository, dipin dengan SHA-256, dan diunggah lewat SFTP; job tidak bergantung pada akses langsung ke `cygwin.com` atau `certutil`
+- Seluruh aset installer disiapkan dan diverifikasi sebelum status `launch_attempted` disimpan, sehingga kegagalan unduhan tidak lagi dilaporkan seolah peluncuran installer mungkin sudah terjadi
 - Setelah verifikasi sukses, record VPS milik user itu saja diperbarui ke user/port/password target; Jobs tetap tidak menyimpan salinan password
 - Installer target dijalankan detached. Setelah installer dimulai tidak ada tombol cancel yang mengklaim dapat membatalkan reinstall dengan aman
 - Gunakan VPS terpisah untuk menjalankan bot (jangan di VPS yang sama yang mau di-reinstall)
