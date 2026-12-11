@@ -116,8 +116,17 @@ LINUX_OPTIONS = {
 
 LANG_OPTIONS = {"en": "English", "cn": "Chinese", "jp": "Japanese"}
 
-REINSTALL_SH_URL = "https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh"
-REINSTALL_BAT_URL = "https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.bat"
+# Pin all upstream bootstrap scripts to one immutable commit. A cached
+# reinstall.sh combined with a newer live trans.sh intentionally aborts as
+# "outdated", so branch-main URLs are unsafe during a destructive workflow.
+REINSTALL_UPSTREAM_COMMIT = "e3dfb4aea1f2dc2d6377167d8250e3e3fc80d98a"
+REINSTALL_UPSTREAM_BASE_URL = (
+    "https://raw.githubusercontent.com/bin456789/reinstall/"
+    + REINSTALL_UPSTREAM_COMMIT
+)
+REINSTALL_SH_URL = REINSTALL_UPSTREAM_BASE_URL + "/reinstall.sh"
+REINSTALL_BAT_URL = REINSTALL_UPSTREAM_BASE_URL + "/reinstall.bat"
+REINSTALL_TRANS_URL = REINSTALL_UPSTREAM_BASE_URL + "/trans.sh"
 # The Cygwin origin can reject data-center IPs with HTTP 403. Keep the exact
 # official, GPG-verified setup binary in the repository so a Windows source VPS
 # never depends on that origin during the destructive reinstall path.
@@ -3800,9 +3809,41 @@ REINSTALLOS_CMD
     )
 
 
+def _upstream_script_version(payload: bytes, name: str) -> str:
+    """Read the compatibility UUID shared by pinned reinstall/trans scripts."""
+    try:
+        text = payload.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"Format {name} upstream tidak valid") from exc
+    match = re.search(r"(?m)^SCRIPT_VERSION=([A-Za-z0-9-]+)\s*$", text)
+    if not match:
+        raise RuntimeError(f"SCRIPT_VERSION {name} upstream tidak ditemukan")
+    return match.group(1)
+
+
+def _pin_upstream_confhome(text: str, windows_batch: bool = False) -> str:
+    """Force runtime downloads to the same immutable upstream commit."""
+    pinned = REINSTALL_UPSTREAM_BASE_URL
+    if windows_batch:
+        main_line = "set confhome=https://raw.githubusercontent.com/bin456789/reinstall/main"
+        china_line = "set confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main"
+        replacement = f"set confhome={pinned}"
+        empty_china = "set confhome_cn="
+    else:
+        main_line = "confhome=https://raw.githubusercontent.com/bin456789/reinstall/main"
+        china_line = "confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main"
+        replacement = f"confhome={pinned}"
+        empty_china = "confhome_cn="
+    if text.count(main_line) != 1 or text.count(china_line) != 1:
+        raise RuntimeError("Sumber upstream berubah; pin commit dibatalkan dengan aman")
+    return text.replace(main_line, replacement, 1).replace(
+        china_line, empty_china, 1
+    )
+
+
 def build_patched_reinstall_script(upstream: bytes, extra_ssh_port: int = 0) -> bytes:
-    """Inject a pinned OpenSSH payload hook before upstream rebuilds its initrd."""
-    text = upstream.decode("utf-8")
+    """Pin upstream and inject OpenSSH before upstream rebuilds its initrd."""
+    text = _pin_upstream_confhome(upstream.decode("utf-8"))
     needle = "    chmod a+x $initrd_dir/trans.sh $initrd_dir/initrd-network.sh\n"
     if text.count(needle) != 1:
         raise RuntimeError("Format reinstall.sh upstream berubah; patch Windows dibatalkan dengan aman")
@@ -3842,8 +3883,10 @@ def build_patched_reinstall_script(upstream: bytes, extra_ssh_port: int = 0) -> 
 
 
 def build_patched_reinstall_batch(upstream: bytes) -> bytes:
-    """Add a non-interactive download path that also works in scheduled tasks."""
-    text = upstream.decode("utf-8-sig")
+    """Pin upstream and add a non-interactive scheduled-task download path."""
+    text = _pin_upstream_confhome(
+        upstream.decode("utf-8-sig"), windows_batch=True
+    )
     needle = 'certutil -urlcache -f -split "%~1" "%~2" >nul'
     if text.count(needle) != 1:
         raise RuntimeError("Format reinstall.bat upstream berubah; patch Windows dibatalkan dengan aman")
@@ -4222,7 +4265,21 @@ def _prepare_installer_assets(
     source_windows: bool = False,
 ) -> tuple:
     """Prepare and validate every asset before launch state is persisted."""
-    reinstall_sh = _download_asset(REINSTALL_SH_URL, max_bytes=512 * 1024)
+    upstream_reinstall_sh = _download_asset(
+        REINSTALL_SH_URL, max_bytes=512 * 1024
+    )
+    upstream_trans_sh = _download_asset(
+        REINSTALL_TRANS_URL, max_bytes=512 * 1024
+    )
+    reinstall_version = _upstream_script_version(
+        upstream_reinstall_sh, "reinstall.sh"
+    )
+    trans_version = _upstream_script_version(upstream_trans_sh, "trans.sh")
+    if reinstall_version != trans_version:
+        raise RuntimeError(
+            "Versi upstream reinstall.sh dan trans.sh tidak cocok; installer belum dijalankan"
+        )
+    reinstall_sh = upstream_reinstall_sh
     reinstall_bat = build_patched_reinstall_batch(
         _download_asset(REINSTALL_BAT_URL, max_bytes=128 * 1024)
     )
@@ -4401,6 +4458,114 @@ def launch_reinstall_sync(
                 ssh.close()
             except Exception:
                 pass
+
+def _installer_log_error_summary(text: str) -> str:
+    """Extract a short non-secret error from a target-side installer log."""
+    clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text or ""))
+    candidates = []
+    for raw_line in clean.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line or re.search(r"(?i)(password|passwd|--password|token|secret)", line):
+            continue
+        if re.search(
+            r"(?i)(error|failed|outdated|not found|invalid|denied|mismatch)",
+            line,
+        ):
+            candidates.append(line[:180])
+    if not candidates:
+        return ""
+    # Preserve order while removing repeated color/header lines.
+    unique = list(dict.fromkeys(candidates[-4:]))
+    return " | ".join(unique)[:400]
+
+
+def probe_source_installer_status_sync(job: dict) -> tuple:
+    """Read detached installer state while the authenticated source OS remains up."""
+    credentials = find_job_vps_credentials(job)
+    if not credentials:
+        return "UNKNOWN", "Kredensial OS sumber tidak tersedia"
+    token = str(job.get("target_pid") or "").strip()
+    if not token:
+        return "UNKNOWN", "Token proses installer tidak tersedia"
+    ssh = None
+    try:
+        ssh, source_os, _, _ = connect_target_sync(credentials, timeout=12)
+        if token.isdigit() and source_os == "linux":
+            remote_dir = "/tmp/reinstallos-installer"
+            command = (
+                f"if [ -f {remote_dir}/exit.code ]; then "
+                f"printf 'STATE:FAILED\\nCODE:'; head -n1 {remote_dir}/exit.code; "
+                f"printf 'LOG_BEGIN\\n'; tail -n 120 {remote_dir}/installer.log 2>/dev/null; "
+                f"printf '\\nLOG_END\\n'; "
+                f"elif kill -0 {token} 2>/dev/null; then printf 'STATE:RUNNING\\n'; "
+                "else printf 'STATE:STOPPED\\n'; fi"
+            )
+            _, stdout, stderr = ssh.exec_command(command, timeout=30)
+            rc, output, error = _read_ssh_streams(stdout, stderr)
+            if rc != 0:
+                return "UNKNOWN", (error or output or "probe Linux gagal")[:300]
+            if output.startswith("STATE:FAILED"):
+                code_match = re.search(r"(?m)^CODE:([^\r\n]+)", output)
+                log_match = re.search(r"LOG_BEGIN\n(.*?)\nLOG_END", output, re.S)
+                code = code_match.group(1).strip() if code_match else "unknown"
+                summary = _installer_log_error_summary(
+                    log_match.group(1) if log_match else ""
+                )
+                detail = f"Installer sumber berhenti dengan exit code {code}."
+                if summary:
+                    detail += " Log: " + summary
+                return "FAILED", detail[:500]
+            if output.startswith("STATE:RUNNING"):
+                return "RUNNING", ""
+            return "STOPPED", "Proses installer sumber sudah berhenti tanpa exit.code"
+
+        if token == "windows-task" and source_os == "windows":
+            script = r'''
+$task = Get-ScheduledTask -TaskName 'ReinstallOS-Installer' -ErrorAction SilentlyContinue
+if (-not $task) { Write-Output 'STATE:UNKNOWN'; exit 0 }
+$info = Get-ScheduledTaskInfo -TaskName 'ReinstallOS-Installer' -ErrorAction SilentlyContinue
+if ($task.State -eq 'Running' -or $info.LastTaskResult -eq 267009) {
+    Write-Output 'STATE:RUNNING'
+} elseif ($info.LastTaskResult -ne 0) {
+    Write-Output 'STATE:FAILED'
+    Write-Output "CODE:$($info.LastTaskResult)"
+    Write-Output 'LOG_BEGIN'
+    Get-Content 'C:\ProgramData\ReinstallOS\installer.log' -Tail 120 -ErrorAction SilentlyContinue
+    Write-Output 'LOG_END'
+} else {
+    Write-Output 'STATE:STOPPED'
+}
+'''
+            _, stdout, stderr = ssh.exec_command(
+                _powershell_encoded_gzip(script), timeout=45
+            )
+            rc, output, error = _read_ssh_streams(stdout, stderr)
+            if rc != 0:
+                return "UNKNOWN", (error or output or "probe Windows gagal")[:300]
+            if output.startswith("STATE:FAILED"):
+                code_match = re.search(r"(?m)^CODE:([^\r\n]+)", output)
+                log_match = re.search(r"LOG_BEGIN\r?\n(.*?)\r?\nLOG_END", output, re.S)
+                code = code_match.group(1).strip() if code_match else "unknown"
+                summary = _installer_log_error_summary(
+                    log_match.group(1) if log_match else ""
+                )
+                detail = f"Installer sumber berhenti dengan task result {code}."
+                if summary:
+                    detail += " Log: " + summary
+                return "FAILED", detail[:500]
+            if output.startswith("STATE:RUNNING"):
+                return "RUNNING", ""
+            return "STOPPED", "Scheduled Task installer sumber sudah berhenti"
+        return "UNKNOWN", f"OS sumber/token tidak cocok: {source_os}/{token[:32]}"
+    except Exception as exc:
+        return "UNKNOWN", str(exc)[:300]
+    finally:
+        if ssh:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+
 
 async def is_port_open(ip: str, port: int, timeout: int = 5) -> bool:
     def probe():
@@ -5849,6 +6014,35 @@ async def monitor_reinstall_job(application: Application, job_id: str, recovered
         if not current or current.get("status") not in ACTIVE_JOB_STATES:
             return
         elapsed = max(0, int(_time.time()) - started_at)
+        old_open = await is_ssh_service_open(vps_ip, old_port)
+
+        # While the original authenticated OS is still reachable, inspect the
+        # detached process/task instead of blindly waiting for a reboot. This
+        # catches post-launch failures such as an upstream version mismatch.
+        if old_open and not offline_seen and current.get("installer_launched"):
+            source_state, source_detail = await asyncio.to_thread(
+                probe_source_installer_status_sync,
+                current,
+            )
+            current = update_reinstall_job(
+                job_id,
+                installer_source_state=source_state,
+                installer_source_checked_at=int(_time.time()),
+            ) or current
+            if source_state == "FAILED":
+                await finish_reinstall_job(
+                    application,
+                    job_id,
+                    "failed",
+                    source_detail or "Installer sumber berhenti sebelum reboot.",
+                )
+                return
+            if source_state not in {"RUNNING", "UNKNOWN"}:
+                logger.info(
+                    "Source installer state: ip=%s state=%s detail=%s",
+                    vps_ip, source_state, source_detail[:180],
+                )
+
         if elapsed >= max_seconds:
             await finish_reinstall_job(
                 application,
@@ -5858,7 +6052,6 @@ async def monitor_reinstall_job(application: Application, job_id: str, recovered
             )
             return
 
-        old_open = await is_ssh_service_open(vps_ip, old_port)
         if not old_open and not offline_seen:
             offline_seen = True
             update_reinstall_job(job_id, offline_seen=True)

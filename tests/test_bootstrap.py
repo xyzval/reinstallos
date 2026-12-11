@@ -454,6 +454,71 @@ class BootstrapTests(unittest.TestCase):
                 )
         put.assert_not_called()
 
+    def test_upstream_runtime_urls_are_pinned_to_one_commit(self):
+        self.assertEqual(len(bot.REINSTALL_UPSTREAM_COMMIT), 40)
+        self.assertNotIn("/main/", bot.REINSTALL_SH_URL)
+        self.assertNotIn("/main/", bot.REINSTALL_BAT_URL)
+        self.assertNotIn("/main/", bot.REINSTALL_TRANS_URL)
+        shell = (
+            "confhome=https://raw.githubusercontent.com/bin456789/reinstall/main\n"
+            "confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main\n"
+        )
+        pinned_shell = bot._pin_upstream_confhome(shell)
+        self.assertIn(bot.REINSTALL_UPSTREAM_COMMIT, pinned_shell)
+        self.assertIn("confhome_cn=\n", pinned_shell)
+        self.assertNotIn("reinstall/main", pinned_shell)
+        batch = (
+            "set confhome=https://raw.githubusercontent.com/bin456789/reinstall/main\n"
+            "set confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main\n"
+        )
+        pinned_batch = bot._pin_upstream_confhome(batch, windows_batch=True)
+        self.assertIn(bot.REINSTALL_UPSTREAM_COMMIT, pinned_batch)
+        self.assertIn("set confhome_cn=\n", pinned_batch)
+
+    def test_mismatched_upstream_versions_fail_before_asset_launch(self):
+        payloads = {
+            bot.REINSTALL_SH_URL: b"SCRIPT_VERSION=AAAA\n",
+            bot.REINSTALL_TRANS_URL: b"SCRIPT_VERSION=BBBB\n",
+        }
+        with patch.object(
+            bot,
+            "_download_asset",
+            side_effect=lambda url, **kwargs: payloads[url],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "tidak cocok"):
+                bot._prepare_installer_assets(False)
+
+    def test_source_exit_code_is_reported_without_waiting_for_timeout(self):
+        class ProbeSSH(_SSH):
+            def exec_command(self, command, timeout=None):
+                output = (
+                    "STATE:FAILED\n"
+                    "CODE:1\n"
+                    "LOG_BEGIN\n"
+                    "--password should-never-leak\n"
+                    "ERROR\n"
+                    "This script is outdated, please download reinstall.sh again.\n"
+                    "LOG_END\n"
+                ).encode()
+                return None, _Stream(output), _Stream()
+
+        ssh = ProbeSSH()
+        job = {"user_id": 1001, "target_pid": "30065"}
+        with patch.object(
+            bot, "find_job_vps_credentials", return_value={"vps_ip": "203.0.113.10"}
+        ), patch.object(
+            bot,
+            "connect_target_sync",
+            return_value=(ssh, "linux", 22022, "root"),
+        ):
+            state, detail = bot.probe_source_installer_status_sync(job)
+
+        self.assertEqual(state, "FAILED")
+        self.assertIn("exit code 1", detail)
+        self.assertIn("outdated", detail)
+        self.assertNotIn("should-never-leak", detail)
+        self.assertTrue(ssh.closed)
+
     def test_add_port_is_additive_and_handles_ubuntu_ssh_socket(self):
         source = inspect.getsource(bot.edit_port_handler)
         self.assertIn('echo "Port $OLD_PORT" >> "$TMP"', source)

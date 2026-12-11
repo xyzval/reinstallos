@@ -442,6 +442,8 @@ systemctl daemon-reload
 - OpenSSH Windows dibundel dari rilis resmi Microsoft Win32-OpenSSH yang dipin dan diverifikasi SHA-256; first boot tidak bergantung pada download OpenSSH
 - Saat reinstall dimulai dari Windows, bootstrap Cygwin resmi versi 2.941 sudah dibundel di repository, dipin dengan SHA-256, dan diunggah lewat SFTP; job tidak bergantung pada akses langsung ke `cygwin.com` atau `certutil`
 - Seluruh aset installer disiapkan dan diverifikasi sebelum status `launch_attempted` disimpan, sehingga kegagalan unduhan tidak lagi dilaporkan seolah peluncuran installer mungkin sudah terjadi
+- `reinstall.sh`, `reinstall.bat`, `trans.sh`, dan download runtime terkait dipin ke satu commit upstream immutable; `SCRIPT_VERSION` wajib cocok sebelum peluncuran agar update branch `main` tidak memecahkan job aktif
+- Selama OS sumber masih dapat diautentikasi, monitor membaca PID/Scheduled Task dan `exit.code`; installer yang berhenti dilaporkan segera dengan ringkasan aman, bukan menunggu timeout 90 menit
 - Setelah verifikasi sukses, record VPS milik user itu saja diperbarui ke user/port/password target; Jobs tetap tidak menyimpan salinan password
 - Installer target dijalankan detached. Setelah installer dimulai tidak ada tombol cancel yang mengklaim dapat membatalkan reinstall dengan aman
 - Gunakan VPS terpisah untuk menjalankan bot (jangan di VPS yang sama yang mau di-reinstall)
